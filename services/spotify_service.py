@@ -1,66 +1,137 @@
-
 import asyncio
+import time
+from datetime import datetime, timezone
 
 from PySide6.QtCore import QThread, Signal
 
 from winsdk.windows.media.control import (
-    GlobalSystemMediaTransportControlsSessionManager
+    GlobalSystemMediaTransportControlsSessionManager as SessionManager,
 )
 
 from lyrics_engine import fetch_lyrics, parse_lyrics
 
+POLL_INTERVAL = 0.25  # seconds; the UI interpolates in between
+
 
 class SpotifyWorker(QThread):
-    updated = Signal(dict)
+    """
+    Emits two light signals instead of one heavy one:
+
+    track_changed(dict)    -> only when the track changes (carries lyrics)
+    playback_updated(dict) -> small dict of numbers, every poll
+    """
+
+    track_changed = Signal(dict)
+    playback_updated = Signal(dict)
 
     def __init__(self):
         super().__init__()
         self.running = True
+        self._cache = {}          # track_key -> parsed lyrics
+        self._lyrics_task = None
+        self._was_connected = None
 
     def stop(self):
         self.running = False
         self.requestInterruption()
 
+    # -------------------------------------------------
+    # helpers
+    # -------------------------------------------------
+
     @staticmethod
-    def find_current_line(lyrics, position):
-        current = -1
+    def pick_session(manager):
+        """Prefer the Spotify session over whatever Windows calls 'current'."""
+        try:
+            for session in manager.get_sessions():
+                if "spotify" in session.source_app_user_model_id.lower():
+                    return session
+        except Exception:
+            pass
+        return manager.get_current_session()
 
-        for index, line in enumerate(lyrics):
-            if position >= line["time"]:
-                current = index
-            else:
-                break
+    @staticmethod
+    def read_position(timeline, playing, duration):
+        """
+        SMTC reports the position *as of last_updated_time*, not as of now.
+        Adding the age of that snapshot removes most of the sync lag.
+        """
+        position = (timeline.position - timeline.start_time).total_seconds()
 
-        return current
+        if playing:
+            try:
+                age = (
+                    datetime.now(timezone.utc) - timeline.last_updated_time
+                ).total_seconds()
+                if age > 0:
+                    position += age
+            except Exception:
+                pass
+
+        position = max(0.0, position)
+        if duration > 0:
+            position = min(position, duration)
+        return position
+
+    async def load_lyrics(self, key, title, artist, duration):
+        """Runs as a background task so playback updates never stall."""
+        lyrics = self._cache.get(key)
+
+        if lyrics is None:
+            lyrics = []
+            try:
+                raw = await asyncio.to_thread(
+                    fetch_lyrics, title, artist, duration
+                )
+                if raw:
+                    lyrics = parse_lyrics(raw)
+            except Exception as error:
+                print(f"Lyrics error: {error}")
+            self._cache[key] = lyrics
+
+        self.track_changed.emit({
+            "connected": True,
+            "key": key,
+            "title": title,
+            "artist": artist,
+            "lyrics": lyrics,
+            "loading": False,
+        })
+
+    def emit_disconnected(self):
+        if self._was_connected is False:
+            return
+        self._was_connected = False
+        self.track_changed.emit({
+            "connected": False,
+            "key": None,
+            "title": "No track playing",
+            "artist": "Waiting for Spotify...",
+            "lyrics": [],
+            "loading": False,
+        })
+        self.playback_updated.emit({
+            "connected": False,
+            "status": "WAITING",
+            "playing": False,
+            "position": 0.0,
+            "duration": 0.0,
+            "stamp": time.monotonic(),
+        })
+
+    # -------------------------------------------------
+    # main loop
+    # -------------------------------------------------
 
     async def monitor(self):
-        manager = await (
-            GlobalSystemMediaTransportControlsSessionManager
-            .request_async()
-        )
-
-        current_track = None
-        lyrics = []
+        manager = await SessionManager.request_async()
+        current_key = None
 
         while self.running and not self.isInterruptionRequested():
-
-            session = manager.get_current_session()
+            session = self.pick_session(manager)
 
             if session is None:
-                self.updated.emit({
-                    "connected": False,
-                    "title": "No track playing",
-                    "artist": "Waiting for Spotify...",
-                    "status": "WAITING",
-                    "previous": "",
-                    "current": "Waiting for Spotify...",
-                    "next": "",
-                    "position": 0,
-                    "duration": 0,
-                    "lyrics": [],
-                    "line_index": -1,
-                })
-
+                self.emit_disconnected()
                 await asyncio.sleep(0.5)
                 continue
 
@@ -69,90 +140,56 @@ class SpotifyWorker(QThread):
                 playback = session.get_playback_info()
                 timeline = session.get_timeline_properties()
 
-                title = media.title
-                artist = media.artist
+                title = media.title or ""
+                artist = media.artist or ""
                 status = playback.playback_status.name
+                playing = status == "PLAYING"
 
-                position = (
-                    timeline.position - timeline.start_time
-                ).total_seconds()
-
-                duration = (
-                    timeline.end_time - timeline.start_time
-                ).total_seconds()
-
-                position = max(0, position)
-                duration = max(0, duration)
-
-                track_key = (title, artist, round(duration))
-
-                # Fetch lyrics when a new track starts
-                if track_key != current_track:
-                    current_track = track_key
-                    lyrics = []
-
-                    try:
-                        raw_lyrics = await asyncio.to_thread(
-                            fetch_lyrics,
-                            title,
-                            artist,
-                            duration
-                        )
-
-                        if raw_lyrics:
-                            lyrics = parse_lyrics(raw_lyrics)
-
-                    except Exception as error:
-                        print(f"Lyrics error: {error}")
-
-                # Find currently active lyric
-                line_index = self.find_current_line(
-                    lyrics,
-                    position
+                duration = max(
+                    0.0,
+                    (timeline.end_time - timeline.start_time).total_seconds(),
                 )
+                position = self.read_position(timeline, playing, duration)
+                stamp = time.monotonic()
 
-                if line_index >= 0:
-                    current_text = lyrics[line_index]["text"]
+                key = (title, artist, round(duration))
 
-                    previous_text = (
-                        lyrics[line_index - 1]["text"]
-                        if line_index > 0 else ""
+                if key != current_key:
+                    current_key = key
+                    self._was_connected = True
+
+                    if self._lyrics_task:
+                        self._lyrics_task.cancel()
+
+                    # Show the new title instantly, lyrics follow
+                    self.track_changed.emit({
+                        "connected": True,
+                        "key": key,
+                        "title": title,
+                        "artist": artist,
+                        "lyrics": [],
+                        "loading": key not in self._cache,
+                    })
+                    self._lyrics_task = asyncio.create_task(
+                        self.load_lyrics(key, title, artist, duration)
                     )
 
-                    next_text = (
-                        lyrics[line_index + 1]["text"]
-                        if line_index + 1 < len(lyrics)
-                        else ""
-                    )
-
-                elif lyrics:
-                    current_text = "Lyrics starting soon..."
-                    previous_text = ""
-                    next_text = lyrics[0]["text"]
-
-                else:
-                    current_text = "No synchronized lyrics found"
-                    previous_text = ""
-                    next_text = ""
-
-                self.updated.emit({
+                self.playback_updated.emit({
                     "connected": True,
-                    "title": title,
-                    "artist": artist,
                     "status": status,
-                    "previous": previous_text,
-                    "current": current_text,
-                    "next": next_text,
+                    "playing": playing,
                     "position": position,
                     "duration": duration,
-                    "lyrics": lyrics,
-                    "line_index": line_index,
+                    "stamp": stamp,
                 })
 
             except Exception as error:
                 print(f"Spotify monitoring error: {error}")
 
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(POLL_INTERVAL)
+
+        if self._lyrics_task:
+            self._lyrics_task.cancel()
 
     def run(self):
         try:

@@ -1,4 +1,3 @@
-
 import sys
 
 from PySide6.QtWidgets import QApplication
@@ -8,32 +7,21 @@ from services.spotify_service import SpotifyWorker
 
 
 def main():
-
     app = QApplication(sys.argv)
-
     app.setApplicationName("Spotify Lyrics")
 
     window = MainWindow()
-
-    # Create Spotify background worker
     worker = SpotifyWorker()
 
-    # Connect worker signals to GUI
-    worker.updated.connect(
-        window.update_spotify
-    )
+    worker.track_changed.connect(window.on_track_changed)
+    worker.playback_updated.connect(window.on_playback_updated)
 
-    # Start monitoring
     worker.start()
 
-    # Safely stop worker when application closes
     app.aboutToQuit.connect(worker.stop)
-    app.aboutToQuit.connect(
-        lambda: worker.wait(2000)
-    )
+    app.aboutToQuit.connect(lambda: worker.wait(2000))
 
     window.show()
-
     sys.exit(app.exec())
 
 
